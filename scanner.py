@@ -13,6 +13,7 @@ import concurrent.futures as cf
 import http.client
 import ipaddress
 import json
+import os
 import re
 import socket
 import ssl
@@ -741,6 +742,205 @@ def evaluate_headers(page, report):
             report.passed("web", "cookies", "Cookie flags are set correctly", affected=[url])
 
 
+# ---------------------------------------------------------------- version → CVE (probe level)
+# Curated product→CVE knowledge base. Each entry gates on the detected version, so a patched
+# host (e.g. Confluence 9.2.28) matches nothing. Live CVSS/KEV is enriched via cve_info() at
+# probe time ("do both": offline table + live authority). Detection only — no payloads fired.
+_VER_RE = re.compile(r"\d+")
+
+
+def _ver(value):
+    parts = tuple(int(x) for x in _VER_RE.findall(str(value))[:4])
+    return parts or (0,)
+
+
+def _lt(v, s):
+    return _ver(v) < _ver(s)
+
+
+def _between(v, lo, hi):          # lo <= v < hi
+    return _ver(lo) <= _ver(v) < _ver(hi)
+
+
+# Which "<lang>2Shell" bucket each stack rolls up to, for reporting.
+STACK_BUCKET = {"java": "Java2Shell", "php": "PHP2Shell", "node": "Node2Shell"}
+
+# CISA KEV catalog, compiled locally by build_kev.py → fast offline comprehensive CVE lookup.
+KEV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kev.json")
+# detected product -> tokens that must all appear in a KEV vendor+product string to match it.
+KEV_MATCH = {
+    "Atlassian Confluence": ["confluence"],
+    "Atlassian Jira": ["jira"],
+    "PHP": ["php"],
+    "Node.js": ["node"],
+}
+_kev_cache = None
+
+
+def load_kev():
+    global _kev_cache
+    if _kev_cache is None:
+        try:
+            with open(KEV_PATH) as fh:
+                _kev_cache = json.load(fh)
+        except (OSError, ValueError):
+            _kev_cache = {"cves": [], "catalogVersion": None}
+    return _kev_cache
+
+
+def kev_for(product):
+    """All CISA-KEV (actively-exploited) CVEs whose vendor/product matches a detected product."""
+    tokens = KEV_MATCH.get(product, [])
+    if not tokens:
+        return []
+    hits = []
+    for entry in load_kev().get("cves", []):
+        haystack = (entry["vendor"] + " " + entry["product"]).lower()
+        if all(tok in haystack for tok in tokens):
+            hits.append(entry)
+    return hits
+
+# product -> list of (cve, title, fallback_severity, is_vulnerable(version)->bool, fix, stack)
+PRODUCT_CVES = {
+    "Atlassian Confluence": [
+        ("CVE-2021-26084", "OGNL pre-auth remote code execution", "critical",
+         lambda v: _lt(v, "7.12.5"),
+         "Upgrade to Confluence 7.13+ (or 6.13.23 / 7.4.11 / 7.11.6 / 7.12.5).", "java"),
+        ("CVE-2022-26134", "OGNL injection remote code execution", "critical",
+         lambda v: _lt(v, "7.18.1"),
+         "Upgrade to Confluence 7.18.1+ (or 7.4.17 / 7.13.7 / 7.14.3 / 7.15.2 / 7.16.4 / 7.17.4).", "java"),
+        ("CVE-2023-22515", "Broken access control / privilege escalation", "critical",
+         lambda v: _between(v, "8.0.0", "8.5.2"),
+         "Upgrade to Confluence 8.5.2+ (or 8.3.3 / 8.4.3).", "java"),
+        ("CVE-2023-22527", "Template injection remote code execution", "critical",
+         lambda v: _between(v, "8.0.0", "8.5.4"),
+         "Upgrade to Confluence 8.5.4+ / 8.6+.", "java"),
+        ("CVE-2024-21683", "Remote code execution via 'Add a new language'", "high",
+         lambda v: _lt(v, "8.9.1"),
+         "Upgrade to Confluence 8.9.1+ (or 8.5.9 LTS+).", "java"),
+    ],
+    "Atlassian Jira": [
+        ("CVE-2019-11581", "Template injection remote code execution", "critical",
+         lambda v: _lt(v, "8.2.3"),
+         "Upgrade to Jira 8.2.3+ (or 7.6.14 / 7.13.5).", "java"),
+        ("CVE-2022-0540", "Seraph authentication bypass", "critical",
+         lambda v: _lt(v, "8.20.6"),
+         "Upgrade to Jira 8.20.6+ (or 8.13.18 / 8.22.0).", "java"),
+    ],
+    "PHP": [
+        ("CVE-2012-1823", "php-cgi query-string argument injection → remote code execution", "critical",
+         lambda v: _lt(v, "5.4.2"),
+         "Upgrade PHP to 5.4.2+ / a supported release; don't run PHP as CGI.", "php"),
+        ("CVE-2019-11043", "php-fpm underflow → remote code execution", "critical",
+         lambda v: _lt(v, "7.1.33") or _between(v, "7.2.0", "7.2.24") or _between(v, "7.3.0", "7.3.11"),
+         "Upgrade PHP to 7.1.33 / 7.2.24 / 7.3.11+.", "php"),
+        ("CVE-2024-4577", "PHP-CGI argument injection → remote code execution", "critical",
+         lambda v: _lt(v, "8.1.29") or _between(v, "8.2.0", "8.2.20") or _between(v, "8.3.0", "8.3.8"),
+         "Upgrade PHP to 8.1.29 / 8.2.20 / 8.3.8+; stop running php-cgi on Windows.", "php"),
+    ],
+    "Node.js": [
+        ("CVE-2023-32002", "Module._load policy-model bypass → remote code execution", "high",
+         lambda v: _lt(v, "16.20.2") or _between(v, "18.0.0", "18.17.1") or _between(v, "20.0.0", "20.5.1"),
+         "Upgrade Node.js to 16.20.2 / 18.17.1 / 20.5.1+.", "node"),
+    ],
+}
+
+
+def detect_products(page):
+    """Fingerprint product + version from an already-fetched page (no extra request)."""
+    body = page.body.decode("latin-1", "ignore") if isinstance(page.body, (bytes, bytearray)) else (page.body or "")
+    low = body.lower()
+    headers = page.headers
+    out = []
+    # Java apps: Atlassian exposes an exact version in an ajs-version-number meta.
+    meta = re.search(r'ajs-version-number"\s*content="([0-9][0-9.]+)"', body)
+    if meta:
+        version = meta.group(1)
+        if "x-arequestid" in headers or "jira-core" in low or "/secure/" in low or "atlassian.jira" in low:
+            out.append(("Atlassian Jira", version))
+        else:
+            out.append(("Atlassian Confluence", version))
+    # PHP: X-Powered-By / Server reliably leak the exact PHP version.
+    php = re.search(r"php/([0-9]+\.[0-9]+\.[0-9]+)",
+                    (headers.get("x-powered-by", "") + " " + headers.get("server", "")), re.I)
+    if php:
+        out.append(("PHP", php.group(1)))
+    # Node.js: X-Powered-By: Express marks the stack; a version only sometimes appears.
+    powered = headers.get("x-powered-by", "").lower()
+    nodever = re.search(r"node(?:\.js)?/?\s*v?([0-9]+\.[0-9]+\.[0-9]+)",
+                        (headers.get("x-powered-by", "") + " " + headers.get("server", "")), re.I)
+    if nodever:
+        out.append(("Node.js", nodever.group(1)))
+    elif "express" in powered:
+        out.append(("Node.js", ""))               # framework known, version not exposed
+    return out
+
+
+def _cve_severity(cve, fallback):
+    """Prefer live CVSS/KEV from cve_info(); fall back to the curated severity."""
+    info = cve_info(cve)
+    if not info:
+        return fallback, ""
+    cvss = info.get("cvss") or 0
+    sev = ("critical" if cvss >= 9 else "high" if cvss >= 7 else "medium" if cvss >= 4
+           else "low" if cvss > 0 else fallback)
+    extra = score_label(info)
+    if info.get("kev"):
+        sev, extra = "critical", extra + " — on CISA KEV (actively exploited)"
+    return sev, extra
+
+
+def check_versions(page, report):
+    """Probe-level CVE check: for each fingerprinted product+version, test EVERY known critical-RCE
+    CVE and record the result explicitly — a red fail if the version is in range, a green pass if it
+    was checked and is not affected. Labelled by its <lang>2Shell bucket (Java2Shell / PHP2Shell / …)."""
+    for product, version in detect_products(page):
+        shown = f"{product} {version}".strip()
+        where = [link(page.url, shown)]
+        # 1) curated, version-gated checks → definitive red (affected) / green (checked, clean).
+        covered = set()
+        for cve, title, fallback, vulnerable, fix, stack in PRODUCT_CVES.get(product, []):
+            bucket = STACK_BUCKET.get(stack, stack)
+            covered.add(cve)
+            if not version:                       # version not exposed → can't version-gate; KEV below covers it
+                continue
+            try:
+                affected = vulnerable(version)
+            except Exception:  # noqa: BLE001
+                affected = False
+            if affected:
+                severity, extra = _cve_severity(cve, fallback)
+                report.failed("patching", f"cve-{cve.lower()}",
+                              f"[{bucket}] {shown} affected by {cve} — {title}", severity,
+                              f"The reported version {version} is within the affected range for {cve}{extra}. "
+                              "Version-based match (no exploit was attempted); confirm the live patch level.",
+                              fix, where)
+            else:
+                report.passed("patching", f"cve-{cve.lower()}",
+                              f"[{bucket}] {shown} not affected by {cve} ({title})",
+                              detail=f"{cve} RCE checked against version {version} — not in the affected range.",
+                              affected=where)
+        # 2) CISA KEV cross-reference: surface EVERY known-exploited CVE for this product that the
+        #    version gate above didn't already evaluate — comprehensive, but flagged to verify since
+        #    KEV carries no version range.
+        bucket = STACK_BUCKET.get({"Atlassian Confluence": "java", "Atlassian Jira": "java",
+                                   "PHP": "php", "Node.js": "node"}.get(product, ""), product)
+        extra_kev = [e for e in kev_for(product) if e["cve"] not in covered]
+        if extra_kev:
+            assets = [link(page.url, f"{e['cve']} — {e['name']}" + (" [ransomware]" if e["ransomware"] else ""))
+                      for e in extra_kev]
+            vlabel = f"version {version}" if version else "version not exposed over HTTP"
+            report.note("patching", f"kev-{product.lower().replace(' ', '-')}",
+                        f"[{bucket}] {product}: {len(extra_kev)} more CISA-KEV CVE(s) to verify ({vlabel})",
+                        f"These are actively-exploited CVEs for {product} in the CISA KEV catalog "
+                        f"(v{load_kev().get('catalogVersion')}) that this probe can't version-match. Confirm the "
+                        "running build is patched against each.")
+            # attach the list
+            report.add("patching", f"kev-{product.lower().replace(' ', '-')}",
+                       f"[{bucket}] {product}: {len(extra_kev)} more CISA-KEV CVE(s) to verify ({vlabel})",
+                       "info", affected=assets)
+
+
 def check_web(host, report, domain=None):
     """With domain set, host is an extra subdomain: redirects off the domain aren't assessed."""
     https_url, http_url = f"https://{host}/", f"http://{host}/"
@@ -791,6 +991,7 @@ def check_web(host, report, domain=None):
                        "Likely a bot wall or error page, whose headers may not match the real site.")
     else:
         evaluate_headers(final, report)
+        check_versions(final, report)        # probe-level version → critical-RCE CVE check
 
     if domain:
         return
