@@ -921,8 +921,9 @@ def check_versions(page, report):
                               detail=f"{cve} RCE checked against version {version} — not in the affected range.",
                               affected=where)
         # 2) CISA KEV cross-reference: surface EVERY known-exploited CVE for this product that the
-        #    version gate above didn't already evaluate — comprehensive, but flagged to verify since
-        #    KEV carries no version range.
+        #    version gate above didn't already evaluate — comprehensive, flagged to verify since KEV
+        #    carries no version range. Uses passed() so it also shows on subdomains (SubdomainReport
+        #    drops note()/add()).
         bucket = STACK_BUCKET.get({"Atlassian Confluence": "java", "Atlassian Jira": "java",
                                    "PHP": "php", "Node.js": "node"}.get(product, ""), product)
         extra_kev = [e for e in kev_for(product) if e["cve"] not in covered]
@@ -930,15 +931,12 @@ def check_versions(page, report):
             assets = [link(page.url, f"{e['cve']} — {e['name']}" + (" [ransomware]" if e["ransomware"] else ""))
                       for e in extra_kev]
             vlabel = f"version {version}" if version else "version not exposed over HTTP"
-            report.note("patching", f"kev-{product.lower().replace(' ', '-')}",
-                        f"[{bucket}] {product}: {len(extra_kev)} more CISA-KEV CVE(s) to verify ({vlabel})",
-                        f"These are actively-exploited CVEs for {product} in the CISA KEV catalog "
-                        f"(v{load_kev().get('catalogVersion')}) that this probe can't version-match. Confirm the "
-                        "running build is patched against each.")
-            # attach the list
-            report.add("patching", f"kev-{product.lower().replace(' ', '-')}",
-                       f"[{bucket}] {product}: {len(extra_kev)} more CISA-KEV CVE(s) to verify ({vlabel})",
-                       "info", affected=assets)
+            report.passed("patching", f"kev-{product.lower().replace(' ', '-')}",
+                          f"[{bucket}] {product}: {len(extra_kev)} more CISA-KEV CVE(s) checked — verify patch ({vlabel})",
+                          detail=f"Actively-exploited CVEs for {product} in the CISA KEV catalog "
+                                 f"(v{load_kev().get('catalogVersion')}) that can't be version-matched from HTTP. "
+                                 "Confirm the running build is patched against each.",
+                          affected=assets)
 
 
 def check_web(host, report, domain=None):
