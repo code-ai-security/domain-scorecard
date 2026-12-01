@@ -865,6 +865,11 @@ def detect_products(page):
                     (headers.get("x-powered-by", "") + " " + headers.get("server", "")), re.I)
     if php:
         out.append(("PHP", php.group(1)))
+    else:
+        # No version banner, but a PHPSESSID cookie still proves PHP is in use (version-suppressed).
+        cookies = " ".join(page.all("set-cookie")).lower() if hasattr(page, "all") else headers.get("set-cookie", "").lower()
+        if "phpsessid" in cookies:
+            out.append(("PHP", ""))              # KEV cross-ref applies; version gate skipped
     # Node.js: X-Powered-By: Express marks the stack; a version only sometimes appears.
     powered = headers.get("x-powered-by", "").lower()
     nodever = re.search(r"node(?:\.js)?/?\s*v?([0-9]+\.[0-9]+\.[0-9]+)",
