@@ -209,7 +209,8 @@ def changes_csv(domain):
 
 
 def all_issues(domain=None):
-    """Every failed check from each domain's latest completed scan, worst first."""
+    """Every check from each domain's latest completed scan — failures worst-first, then the
+    passed checks (so you can see what was tested and cleared, not only the problems)."""
     query = ("SELECT result FROM scans WHERE id IN "
              "(SELECT MAX(id) FROM scans WHERE status='done' GROUP BY domain)")
     issues = []
@@ -219,9 +220,10 @@ def all_issues(domain=None):
             if domain and result["domain"] != domain:
                 continue
             for finding in result["findings"]:
-                if finding["status"] == "fail":
+                if finding["status"] in ("fail", "pass"):
                     issues.append({**finding, "domain": result["domain"], "scanned": result["finished"]})
-    issues.sort(key=lambda f: (scanner.SEVERITY_ORDER[f["severity"]], f["domain"], f["title"]))
+    issues.sort(key=lambda f: (0 if f["status"] == "fail" else 1,
+                               scanner.SEVERITY_ORDER[f["severity"]], f["domain"], f["title"]))
     return issues
 
 

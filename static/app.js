@@ -356,17 +356,23 @@ function renderIssues(issues) {
   const draw = () => {
     const text = state.issueSearch.toLowerCase();
     const shown = issues.filter((i) => (!state.issueSeverity || i.severity === state.issueSeverity) &&
+      (!state.issueStatus || i.status === state.issueStatus) &&
       (!text || `${i.domain} ${i.title} ${(i.affected || []).map((a) => a.label).join(" ")}`.toLowerCase().includes(text)));
     pane.replaceChildren(
-      h("p", { class: "muted small" }, `Showing ${shown.length} of ${issues.length} issues`),
+      h("p", { class: "muted small" }, `Showing ${shown.length} of ${issues.length} checks`),
       ...shown.map((i) => finding(i, { domain: true })));
   };
   draw();
   return [
     h("a", { class: "back", href: "#/" }, "← All domains"),
-    h("div", { class: "tiles" }, severities.map((s) => h("div", { class: "tile" },
-      h("div", { class: "value" }, String(issues.filter((i) => i.severity === s).length)),
-      h("div", { class: "muted small" }, `${s[0].toUpperCase()}${s.slice(1)} issues`)))),
+    h("div", { class: "tiles" }, [
+      ...severities.map((s) => h("div", { class: "tile" },
+        h("div", { class: "value" }, String(issues.filter((i) => i.status === "fail" && i.severity === s).length)),
+        h("div", { class: "muted small" }, `${s[0].toUpperCase()}${s.slice(1)} issues`))),
+      h("div", { class: "tile" },
+        h("div", { class: "value" }, String(issues.filter((i) => i.status === "pass").length)),
+        h("div", { class: "muted small" }, "Passed")),
+    ]),
     h("section", { class: "card" },
       h("div", { class: "toolbar" },
         h("div", { class: "filters" },
@@ -374,7 +380,10 @@ function renderIssues(issues) {
             oninput: (e) => { state.issueSearch = e.target.value; draw(); } }),
           h("select", { "aria-label": "Filter by severity", onchange: (e) => { state.issueSeverity = e.target.value; draw(); } },
             h("option", { value: "" }, "All severities"),
-            severities.map((s) => h("option", { value: s, selected: state.issueSeverity === s }, `${s[0].toUpperCase()}${s.slice(1)}`)))),
+            severities.map((s) => h("option", { value: s, selected: state.issueSeverity === s }, `${s[0].toUpperCase()}${s.slice(1)}`))),
+          h("select", { "aria-label": "Filter by result", onchange: (e) => { state.issueStatus = e.target.value; draw(); } },
+            [["", "All results"], ["fail", "Failing"], ["pass", "Passed"]].map(([v, l]) =>
+              h("option", { value: v, selected: state.issueStatus === v }, l)))),
         h("div", { class: "filters" }, expandButtons("#issue-list"), h("a", { class: "button", href: "/api/issues.csv" }, "Export issues CSV"))),
       issues.length ? pane : h("p", { class: "empty" }, "No issues yet. Scan a domain to see results here.")),
   ];
