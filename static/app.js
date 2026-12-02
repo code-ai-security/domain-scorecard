@@ -428,6 +428,23 @@ function changesCard(domain, change) {
     group("Could not confirm", change.unconfirmed, "unknown", "Unsure", false));
 }
 
+function compromiseCard(ca) {
+  if (!ca) return null;
+  const pill = ca.status === "indicators" ? "critical" : ca.status === "verify" ? "unknown" : "pass";
+  const label = ca.status === "indicators" ? "Indicators found" : ca.status === "verify" ? "Verify" : "No compromise";
+  return h("section", { class: "card", id: "compromise" },
+    h("div", { class: "toolbar" },
+      h("h2", {}, "Compromise assessment"),
+      h("span", { class: `pill ${pill}` }, label)),
+    h("p", {}, ca.verdict),
+    h("p", { class: "muted small" }, `${ca.checked} compromise-relevant checks · ${ca.failed} indicator(s) · ${ca.verify} to verify · based on online/OSINT data, not an exploitation test.`),
+    h("ul", { class: "affected" }, ca.indicators.map((i) => {
+      const p = i.status === "fail" ? i.severity : i.status === "unknown" ? "unknown" : "pass";
+      const tag = i.status === "fail" ? i.severity : i.status === "unknown" ? "check" : "ok";
+      return h("li", {}, h("span", { class: `pill ${p}` }, tag), ` ${i.factor_name}: ${i.title}`);
+    })));
+}
+
 function renderDomain(detail) {
   const latest = detail.latest;
   const current = detail.history[detail.history.length - 1];
@@ -462,6 +479,7 @@ function renderDomain(detail) {
   ));
   if (!latest) return blocks;
 
+  if (latest.compromise) blocks.push(compromiseCard(latest.compromise));
   if (detail.changes) blocks.push(changesCard(detail.domain, detail.changes));
 
   blocks.push(h("div", { class: "two" },

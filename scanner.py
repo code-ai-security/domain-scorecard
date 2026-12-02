@@ -106,6 +106,52 @@ def grade_for(score):
     return "F"
 
 
+# (factor, check) pairs — and check prefixes — that indicate compromise or an active path to it.
+COMPROMISE_CHECKS = {
+    ("reputation", "tags"),        # malware / C2 / botnet / compromised host tags
+    ("reputation", "blocklist"),   # spam blocklists
+    ("reputation", "malware"),     # Cloudflare malware-domain feed
+    ("reputation", "threat"),      # malware-domain threat feed
+    ("surface", "dangling"),       # dangling CNAME → subdomain takeover
+    ("surface", "sensitive"),      # exposed admin / non-production hosts
+    ("surface", "private-ip"),     # internal IPs leaked in public DNS
+    ("network", "ports"),          # risky services exposed to the internet
+    ("patching", "cves"),          # Shodan-reported known CVEs
+    ("patching", "eol"),           # end-of-life software
+}
+
+
+def _is_compromise_check(f):
+    key = (f["factor"], f["check"])
+    return key in COMPROMISE_CHECKS or f["check"].startswith(("cve-", "kev-"))
+
+
+def compromise_assessment(findings):
+    """Roll the compromise-relevant checks into one verdict: active indicators (failed), items to
+    verify (known-exploited CVEs we couldn't version-match, or checks that couldn't run), and the
+    clean passes. Everything here is from online/OSINT + light reads — not an exploitation test."""
+    indicators = [f for f in findings if _is_compromise_check(f)]
+    failed = [f for f in indicators if f["status"] == "fail"]
+    verify = [f for f in indicators if f["status"] in ("unknown",)] + \
+             [f for f in indicators if f["status"] == "pass" and f["check"].startswith("kev-")]
+    if failed:
+        status = "indicators"
+        verdict = f"{len(failed)} compromise indicator(s) / high-risk exposure(s) found — investigate."
+    elif verify:
+        status = "verify"
+        verdict = "No active compromise indicators found; some known-exploited CVEs couldn't be version-matched — verify patch levels."
+    else:
+        status = "clean"
+        verdict = "No indicators of compromise found in online/OSINT data."
+    summary = [{"title": f["title"], "status": f["status"], "severity": f["severity"],
+                "factor": f["factor"], "factor_name": FACTORS[f["factor"]][0],
+                "affected": len(f.get("affected") or [])}
+               for f in sorted(indicators, key=lambda x: (0 if x["status"] == "fail" else 1,
+                                                           SEVERITY_ORDER[x["severity"]]))]
+    return {"status": status, "verdict": verdict, "failed": len(failed),
+            "verify": len(verify), "checked": len(indicators), "indicators": summary}
+
+
 def compute_scores(findings):
     """Each factor starts at 100 and loses points per failed check.
 
@@ -772,7 +818,7 @@ KEV_MATCH = {
     "Atlassian Confluence": ["confluence"],
     "Atlassian Jira": ["jira"],
     "PHP": ["php"],
-    "Node.js": ["node"],
+    "Node.js": ["node.js"],          # not bare "node" — that false-matched "…Network Node Manager"
 }
 _kev_cache = None
 
@@ -1506,7 +1552,7 @@ def scan(domain, deep=False, progress=lambda stage: None):
     scores = compute_scores(findings)
     return {
         "domain": domain, "deep": deep, "started": started, "finished": time.time(),
-        **scores, "findings": findings,
+        **scores, "findings": findings, "compromise": compromise_assessment(findings),
         "assets": {
             "primary_host": primary, "mail_servers": mx, "ips": sorted(ip_hosts),
             "subdomains_found": names_total, "subdomains_checked": names_checked,
