@@ -245,6 +245,7 @@ function renderPortfolio(data) {
   blocks.push(h("section", { class: "card" },
     h("div", { class: "toolbar" }, h("div", { class: "filters" }, search, grade),
       h("div", { class: "filters" }, h("a", { class: "button", href: "#/issues" }, "View all issues"),
+        h("a", { class: "button", href: "#/pqc" }, "Post-quantum"),
         h("a", { class: "button", href: "/api/issues.csv" }, "Export issues CSV"),
         h("a", { class: "button", href: "/api/export.csv" }, "Export scores CSV"))),
     h("div", { id: "rows" }, table(data)),
@@ -462,6 +463,42 @@ function compromiseCard(ca) {
     })));
 }
 
+function renderPqc(data) {
+  const tile = (n, label) => h("div", { class: "tile" }, h("div", { class: "value" }, String(n)), h("div", { class: "muted small" }, label));
+  const hostLi = (e) => h("li", {}, `${e.domain}: ${e.host}`, e.label ? h("span", { class: "muted small" }, ` — ${e.label}`) : null);
+  const blocks = [
+    h("a", { class: "back", href: "#/" }, "← All domains"),
+    h("div", { class: "tiles" }, tile(data.ready_count, "PQC-ready"), tile(data.action_count, "Needs action"), tile(data.unknown_count, "Inconclusive")),
+  ];
+  if (data.action.length) {
+    const g = data.remediation || {};
+    blocks.push(h("section", { class: "card" },
+      h("h2", {}, `Needs action — classical key exchange only (${data.action.length})`),
+      h("p", { class: "muted small" }, "Exposed to “harvest now, decrypt later”: traffic captured today could be decrypted by a future quantum computer."),
+      h("ul", { class: "affected" }, data.action.map(hostLi)),
+      g.why && h("div", { class: "block" }, h("h4", {}, "Why it matters"), h("p", {}, g.why)),
+      g.steps && h("div", { class: "block" }, h("h4", {}, "What needs to be done"), h("ol", {}, g.steps.map((s) => h("li", {}, s)))),
+      g.verify && h("div", { class: "block" }, h("h4", {}, "Verify"), h("pre", {}, g.verify))));
+  }
+  if (data.ready.length) {
+    blocks.push(h("section", { class: "card" },
+      h("h2", {}, `Post-quantum ready (${data.ready_count})`),
+      ...data.ready.map((grp) => h("div", { class: "block" },
+        h("h4", {}, `${grp.group} (${grp.hosts.length})`),
+        h("ul", { class: "affected" }, grp.hosts.map(hostLi))))));
+  }
+  if (data.unknown.length) {
+    blocks.push(h("section", { class: "card" },
+      h("h2", {}, `Inconclusive (${data.unknown.length})`),
+      h("p", { class: "muted small" }, "Could not complete a TLS 1.3 probe (filtered, no TLS 1.3, or non-standard endpoint)."),
+      h("ul", { class: "affected" }, data.unknown.map((e) => h("li", {}, `${e.domain}: ${e.host}`, e.detail ? h("span", { class: "muted small" }, ` — ${e.detail}`) : null)))));
+  }
+  if (!data.ready.length && !data.action.length && !data.unknown.length) {
+    blocks.push(h("section", { class: "card empty" }, "No post-quantum data yet. Scan a domain to populate this."));
+  }
+  return blocks;
+}
+
 function renderDomain(detail) {
   const latest = detail.latest;
   const current = detail.history[detail.history.length - 1];
@@ -575,6 +612,16 @@ async function rerender(force) {
       const signature = JSON.stringify(["issues", issues.length, issues.map((i) => i.scanned)]);
       if (force || (signature !== state.signature && !editing)) {
         view.replaceChildren(...renderIssues(issues));
+        state.signature = signature;
+      }
+      queueLabel.textContent = "";
+    } else if (location.hash === "#/pqc") {
+      const data = await api("/api/pqc");
+      const portfolioData = await api("/api/portfolio");
+      active = portfolioData.domains.some((r) => r.status === "queued" || r.status === "running");
+      const signature = JSON.stringify(["pqc", data.ready_count, data.action_count, data.unknown_count]);
+      if (force || (signature !== state.signature && !editing)) {
+        view.replaceChildren(...renderPqc(data));
         state.signature = signature;
       }
       queueLabel.textContent = "";

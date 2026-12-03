@@ -208,6 +208,43 @@ def changes_csv(domain):
     return out.getvalue().encode()
 
 
+def pqc_overview():
+    """Post-quantum TLS readiness across every domain's latest scan, grouped by status
+    (ready / needs action / inconclusive) with one shared remediation guide."""
+    query = ("SELECT result FROM scans WHERE id IN "
+             "(SELECT MAX(id) FROM scans WHERE status='done' GROUP BY domain)")
+    ready, action, unknown, guide = [], [], [], None
+    with db() as connection:
+        for row in connection.execute(query):
+            result = remediation.enrich(json.loads(row["result"]))
+            domain = result["domain"]
+            for finding in result["findings"]:
+                if finding["check"] != "pqc":
+                    continue
+                match = re.search(r"supported \((.+?)\)", finding["title"])
+                group_name = match.group(1) if match else "post-quantum"
+                for target in finding["affected"] or [{"label": domain, "url": None}]:
+                    host = (urllib.parse.urlsplit(target["url"]).hostname if target.get("url") else domain) or domain
+                    entry = {"domain": domain, "host": host, "group": group_name}
+                    if finding["status"] == "pass":
+                        ready.append(entry)
+                    elif finding["status"] == "fail":
+                        action.append({"domain": domain, "host": host, "label": "classical only"})
+                        guide = guide or finding.get("recommendation")
+                    else:
+                        unknown.append({"domain": domain, "host": host, "detail": finding.get("detail", "")})
+    grouped = {}
+    for entry in ready:
+        grouped.setdefault(entry["group"], []).append(entry)
+    ready_groups = [{"group": k, "hosts": sorted(v, key=lambda x: (x["domain"], x["host"]))}
+                    for k, v in sorted(grouped.items())]
+    key = lambda x: (x["domain"], x["host"])  # noqa: E731
+    return {"ready": ready_groups, "ready_count": len(ready),
+            "action": sorted(action, key=key), "action_count": len(action),
+            "unknown": sorted(unknown, key=key), "unknown_count": len(unknown),
+            "remediation": guide}
+
+
 def all_issues(domain=None):
     """Every check from each domain's latest completed scan — failures worst-first, then the
     passed checks (so you can see what was tested and cleared, not only the problems)."""
@@ -316,6 +353,8 @@ class Handler(BaseHTTPRequestHandler):
                                   {"Content-Disposition": 'attachment; filename="domain-scorecard.csv"'})
         if path == "/api/issues":
             return self.send_json({"issues": all_issues()})
+        if path == "/api/pqc":
+            return self.send_json(pqc_overview())
         if path == "/api/issues.csv":
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             domain = scanner.normalize_domain(query.get("domain", [""])[0])
