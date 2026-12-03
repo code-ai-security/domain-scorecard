@@ -126,6 +126,139 @@ def _is_compromise_check(f):
     return key in COMPROMISE_CHECKS or f["check"].startswith(("cve-", "kev-"))
 
 
+# ---------------------------------------------------------------- M&A due-diligence module
+LOOKALIKE_TLDS = ["com", "net", "org", "io", "co", "health", "app", "us", "info", "online", "site", "inc"]
+HOMOGLYPHS = {"l": ["i", "1"], "i": ["l", "1"], "o": ["0"], "m": ["rn"], "e": ["3"], "s": ["5"], "n": ["m"]}
+LOOKALIKE_AFFIXES = ["inc", "portal", "app", "secure", "login", "health", "hq"]
+LOOKALIKE_PREFIXES = ["get", "my", "secure", "login", "app"]
+
+
+def _a_records(name):
+    try:
+        return {ip for ip in dns_query(name, "A").of_type(DNS_TYPES["A"])}
+    except (LookupFailed, Exception):  # noqa: BLE001 — NXDOMAIN / resolver error → treat as unresolved
+        return set()
+
+
+def typosquats(domain):
+    """Generate common lookalike/typosquat variants of a domain (bounded, deterministic)."""
+    parts = domain.split(".")
+    sld, tld = parts[0], ".".join(parts[1:])
+    base_tld = parts[-1]
+    out = set()
+    for t in LOOKALIKE_TLDS:                                    # TLD swaps
+        if t != tld:
+            out.add(f"{sld}.{t}")
+    for i in range(len(sld)):                                  # omission
+        out.add(sld[:i] + sld[i + 1:] + "." + tld)
+    for i in range(len(sld)):                                  # duplication
+        out.add(sld[:i + 1] + sld[i] + sld[i + 1:] + "." + tld)
+    for i in range(len(sld) - 1):                              # adjacent transposition
+        out.add(sld[:i] + sld[i + 1] + sld[i] + sld[i + 2:] + "." + tld)
+    for i, ch in enumerate(sld):                               # homoglyph single-substitution
+        for rep in HOMOGLYPHS.get(ch, []):
+            out.add(sld[:i] + rep + sld[i + 1:] + "." + tld)
+    for suf in LOOKALIKE_AFFIXES:                              # additions
+        if suf not in sld:
+            out.add(f"{sld}-{suf}.{base_tld}")
+            out.add(f"{sld}{suf}.{base_tld}")
+    for pre in LOOKALIKE_PREFIXES:
+        out.add(f"{pre}-{sld}.{base_tld}")
+    out.discard(domain)
+    return sorted(c for c in out if DOMAIN_RE.match(c))[:60]
+
+
+def check_lookalikes(domain, report):
+    """Lookalike/typosquat exposure: which variants are registered elsewhere (impersonation/phishing
+    risk) vs. unregistered (defensive-registration gap). Domains sharing this domain's own IPs are
+    treated as owned and skipped. Passive DNS only."""
+    apex = _a_records(domain)
+    cands = typosquats(domain)
+    registered, available = [], []
+
+    def probe(name):
+        return name, _a_records(name)
+    with cf.ThreadPoolExecutor(max_workers=10) as pool:
+        for name, ips in pool.map(probe, cands):
+            if not ips:
+                available.append(name)
+            elif not (ips & apex):                             # resolves, but not to our own infra
+                registered.append(f"{name} → {', '.join(sorted(ips))}")
+    if registered:
+        report.note("surface", "mna-lookalike-registered",
+                    f"{len(registered)} lookalike domain(s) registered to someone else",
+                    "Verify ownership. Any not owned by the company are live impersonation / phishing infrastructure.",
+                    affected=[asset(r) for r in registered[:40]])
+    else:
+        report.passed("surface", "mna-lookalike-registered", "No lookalike domains registered outside the company's own infrastructure")
+    if available:
+        report.note("surface", "mna-lookalike-available",
+                    f"{len(available)} lookalike domain(s) are unregistered (defensive-registration gap)",
+                    "An attacker could register these for phishing. Consider defensive registration of the closest ones.",
+                    affected=[asset(a) for a in available[:40]])
+
+
+def check_exposure(domain, report):
+    """Public code/secret exposure: whether an obvious GitHub org exists and has public repos (review
+    for leaked code/secrets). Optional code search if GITHUB_TOKEN is set. Passive."""
+    org = domain.split(".")[0]
+    try:
+        status, data = http_json(f"https://api.github.com/orgs/{org}", timeout=12)
+    except LookupFailed:
+        return
+    if status == 200 and isinstance(data, dict):
+        repos = data.get("public_repos", 0)
+        if repos:
+            report.note("reputation", "mna-gh-org", f"Public GitHub org '{org}' has {repos} public repo(s)",
+                        "Review public repositories for leaked code, credentials or internal references.",
+                        affected=[link(data.get("html_url", f"https://github.com/{org}"), f"github.com/{org}")])
+        else:
+            report.passed("reputation", "mna-gh-org", f"GitHub org '{org}' exists but has no public repositories")
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        try:
+            status, data = http_json(f"https://api.github.com/search/code?q=%22{domain}%22&per_page=10",
+                                     {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}, timeout=15)
+            hits = (data or {}).get("items", []) if status == 200 else []
+            if hits:
+                report.note("reputation", "mna-gh-code", f"{(data or {}).get('total_count', len(hits))} public code result(s) mention '{domain}'",
+                            "Review for leaked credentials, internal hostnames or source.",
+                            affected=[link(h.get("html_url"), h.get("repository", {}).get("full_name", "repo")) for h in hits[:15]])
+            else:
+                report.passed("reputation", "mna-gh-code", f"No public code results mention '{domain}'")
+        except LookupFailed:
+            pass
+
+
+def ma_assessment(findings):
+    """M&A due-diligence rollup: brand/lookalike exposure, public code exposure, and email
+    spoofability — the externally-visible items a deal team cares about."""
+    items = [f for f in findings if f["check"].startswith("mna-")]
+    # email spoofability: surface the DMARC enforcement level for the deal team
+    dmarc = next((f for f in findings if f["check"] == "dmarc"), None)
+    enforce = None
+    if dmarc:
+        at_reject = "p=reject" in (dmarc.get("detail", "").lower())
+        enforce = {"title": "Email spoofing: DMARC at p=reject" if at_reject else
+                   ("Email spoofing: DMARC not at p=reject" if dmarc["status"] == "pass" else dmarc["title"]),
+                   "status": "pass" if at_reject else ("note" if dmarc["status"] == "pass" else "fail"),
+                   "factor_name": "Email security"}
+    attention = [f for f in items if f["check"] in ("mna-lookalike-registered", "mna-gh-org", "mna-gh-code") and f["status"] == "info"]
+    gaps = [f for f in items if f["check"] == "mna-lookalike-available" and f["status"] == "info"]
+    if attention:
+        verdict = f"{len(attention)} external exposure item(s) for the deal team to review (impersonation / public code)."
+    elif enforce and enforce["status"] != "pass":
+        verdict = "Low external exposure; tighten email spoofing protection (DMARC not at reject)."
+    else:
+        verdict = "Low external exposure: no lookalike impersonation, public code, or email-spoofing gaps found."
+    summary = [{"title": f["title"], "status": f["status"], "factor_name": FACTORS[f["factor"]][0],
+                "affected": len(f.get("affected") or [])} for f in items]
+    if enforce:
+        summary.insert(0, {"title": enforce["title"], "status": enforce["status"],
+                           "factor_name": enforce["factor_name"], "affected": 0})
+    return {"verdict": verdict, "attention": len(attention), "gaps": len(gaps), "indicators": summary}
+
+
 def compromise_assessment(findings):
     """Roll the compromise-relevant checks into one verdict: active indicators (failed), items to
     verify (known-exploited CVEs we couldn't version-match, or checks that couldn't run), and the
@@ -1539,6 +1672,10 @@ def scan(domain, deep=False, progress=lambda stage: None):
     if blocklist_ips:
         guarded(report, "reputation", "dnsbl", "Blocklists could not be checked", check_blocklists, blocklist_ips, report)
 
+    progress("Checking brand & exposure")
+    guarded(report, "surface", "mna-lookalike", "Lookalike check failed", check_lookalikes, domain, report)
+    guarded(report, "reputation", "mna-exposure", "Exposure check failed", check_exposure, domain, report)
+
     if deep:
         progress("Running authorized deep checks")
         guarded(report, "surface", "exposed", "Sensitive-file checks failed", check_exposures, primary, report)
@@ -1553,6 +1690,7 @@ def scan(domain, deep=False, progress=lambda stage: None):
     return {
         "domain": domain, "deep": deep, "started": started, "finished": time.time(),
         **scores, "findings": findings, "compromise": compromise_assessment(findings),
+        "ma": ma_assessment(findings),
         "assets": {
             "primary_host": primary, "mail_servers": mx, "ips": sorted(ip_hosts),
             "subdomains_found": names_total, "subdomains_checked": names_checked,

@@ -428,6 +428,23 @@ function changesCard(domain, change) {
     group("Could not confirm", change.unconfirmed, "unknown", "Unsure", false));
 }
 
+function maCard(ma) {
+  if (!ma) return null;
+  const pill = ma.attention ? "medium" : ma.gaps ? "unknown" : "pass";
+  const label = ma.attention ? "Review" : ma.gaps ? "Gaps" : "Low exposure";
+  return h("section", { class: "card", id: "ma" },
+    h("div", { class: "toolbar" },
+      h("h2", {}, "M&A Due Diligence"),
+      h("span", { class: `pill ${pill}` }, label)),
+    h("p", {}, ma.verdict),
+    h("p", { class: "muted small" }, `${ma.attention} item(s) to review · ${ma.gaps} lookalike gap(s) · external OSINT only.`),
+    h("ul", { class: "affected" }, ma.indicators.map((i) => {
+      const p = i.status === "fail" ? (i.severity || "medium") : i.status === "info" ? "unknown" : "pass";
+      const tag = i.status === "fail" ? (i.severity || "issue") : i.status === "info" ? "review" : "ok";
+      return h("li", {}, h("span", { class: `pill ${p}` }, tag), ` ${i.factor_name}: ${i.title}`);
+    })));
+}
+
 function compromiseCard(ca) {
   if (!ca) return null;
   const pill = ca.status === "indicators" ? "critical" : ca.status === "verify" ? "unknown" : "pass";
@@ -480,6 +497,7 @@ function renderDomain(detail) {
   if (!latest) return blocks;
 
   if (latest.compromise) blocks.push(compromiseCard(latest.compromise));
+  if (latest.ma) blocks.push(maCard(latest.ma));
   if (detail.changes) blocks.push(changesCard(detail.domain, detail.changes));
 
   blocks.push(h("div", { class: "two" },
