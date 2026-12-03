@@ -463,38 +463,71 @@ function compromiseCard(ca) {
     })));
 }
 
-function renderPqc(data) {
-  const tile = (n, label) => h("div", { class: "tile" }, h("div", { class: "value" }, String(n)), h("div", { class: "muted small" }, label));
-  const hostLi = (e) => h("li", {}, `${e.domain}: ${e.host}`, e.label ? h("span", { class: "muted small" }, ` — ${e.label}`) : null);
+function renderPqc(data, domainFilter) {
+  // Optionally narrow the whole report to a single domain (reached from that domain's report page).
+  let ready = data.ready, action = data.action, unknown = data.unknown;
+  if (domainFilter) {
+    ready = data.ready.map((g) => ({ group: g.group, hosts: g.hosts.filter((x) => x.domain === domainFilter) })).filter((g) => g.hosts.length);
+    action = data.action.filter((x) => x.domain === domainFilter);
+    unknown = data.unknown.filter((x) => x.domain === domainFilter);
+  }
+  const readyCount = ready.reduce((n, g) => n + g.hosts.length, 0);
+  const tested = readyCount + action.length + unknown.length;
+  const tile = (n, label, variant) => h("div", { class: `tile${variant ? " " + variant : ""}` }, h("div", { class: "value" }, String(n)), h("div", { class: "muted small" }, label));
+  const hostLink = (e) => h("a", { href: `https://${e.host}/`, target: "_blank", rel: "noopener" }, e.host);
+  const byDomain = (list) => Object.entries(list.reduce((m, e) => ((m[e.domain] = m[e.domain] || []).push(e), m), {})).sort((a, b) => a[0].localeCompare(b[0]));
+  // One host group: a labelled grid of clickable hosts. In cross-domain view we group by domain.
+  const hostGroups = (list) => domainFilter
+    ? [h("ul", { class: "hostgrid" }, list.map((e) => h("li", {}, hostLink(e))))]
+    : byDomain(list).map(([dom, hosts]) => h("div", { class: "pqc-grp" },
+        h("h3", {}, h("span", { class: "tag" }, dom), ` — ${hosts.length} host${hosts.length === 1 ? "" : "s"}`),
+        h("ul", { class: "hostgrid" }, hosts.map((e) => h("li", {}, hostLink(e))))));
+
   const blocks = [
-    h("a", { class: "back", href: "#/" }, "← All domains"),
-    h("div", { class: "tiles" }, tile(data.ready_count, "PQC-ready"), tile(data.action_count, "Needs action"), tile(data.unknown_count, "Inconclusive")),
+    h("a", { class: "back", href: domainFilter ? `#/d/${encodeURIComponent(domainFilter)}` : "#/" }, domainFilter ? `← ${domainFilter} report` : "← All domains"),
+    h("div", { class: "pqc-intro" },
+      h("h1", {}, "Post-quantum readiness"),
+      h("p", { class: "pqc-note" }, domainFilter
+        ? `TLS key-exchange posture for ${domainFilter}: which hosts negotiate a quantum-resistant (ML-KEM hybrid) handshake, and which still rely on classical cryptography.`
+        : "Which hosts across every scanned domain negotiate a quantum-resistant (ML-KEM hybrid) TLS key exchange, and which still rely on classical cryptography exposed to “harvest now, decrypt later.”")),
+    h("div", { class: "tiles" },
+      tile(readyCount, "PQC-ready", "ready"),
+      tile(action.length, "Needs action", "warn"),
+      tile(unknown.length, "Inconclusive"),
+      tile(tested, "Hosts tested")),
   ];
-  if (data.action.length) {
+
+  if (action.length) {
     const g = data.remediation || {};
     blocks.push(h("section", { class: "card" },
-      h("h2", {}, `Needs action — classical key exchange only (${data.action.length})`),
-      h("p", { class: "muted small" }, "Exposed to “harvest now, decrypt later”: traffic captured today could be decrypted by a future quantum computer."),
-      h("ul", { class: "affected" }, data.action.map(hostLi)),
-      g.why && h("div", { class: "block" }, h("h4", {}, "Why it matters"), h("p", {}, g.why)),
-      g.steps && h("div", { class: "block" }, h("h4", {}, "What needs to be done"), h("ol", {}, g.steps.map((s) => h("li", {}, s)))),
-      g.verify && h("div", { class: "block" }, h("h4", {}, "Verify"), h("pre", {}, g.verify))));
+      h("div", { class: "pqc-head" }, h("h2", {}, "Needs action — classical key exchange only"), h("span", { class: "pqc-badge warn" }, `${action.length} host${action.length === 1 ? "" : "s"}`)),
+      h("p", { class: "pqc-note" }, "These hosts prefer a classical key exchange, so traffic captured today could be decrypted by a future quantum computer. Most are self-hosted origins sitting behind no post-quantum-capable CDN."),
+      ...hostGroups(action),
+      g.steps && h("div", { class: "block" }, h("div", { class: "section-title" }, "What needs to be done"), h("ol", { class: "fixsteps" }, g.steps.map((s) => h("li", {}, s)))),
+      g.verify && h("div", { class: "block" }, h("div", { class: "section-title" }, "Verify"), h("div", { class: "pqc-verify" }, g.verify))));
   }
-  if (data.ready.length) {
+  if (readyCount) {
     blocks.push(h("section", { class: "card" },
-      h("h2", {}, `Post-quantum ready (${data.ready_count})`),
-      ...data.ready.map((grp) => h("div", { class: "block" },
-        h("h4", {}, `${grp.group} (${grp.hosts.length})`),
-        h("ul", { class: "affected" }, grp.hosts.map(hostLi))))));
+      h("div", { class: "pqc-head" }, h("h2", {}, "Post-quantum ready"), h("span", { class: "pqc-badge ready" }, `${readyCount} host${readyCount === 1 ? "" : "s"}`)),
+      h("p", { class: "pqc-note" }, "These hosts negotiate an ML-KEM hybrid group — a quantum-resistant handshake. Readiness is usually inherited from the CDN/edge that terminates TLS."),
+      ...ready.map((grp) => h("div", { class: "pqc-grp" },
+        h("h3", {}, h("span", { class: "tag" }, grp.group), ` — ${grp.hosts.length} host${grp.hosts.length === 1 ? "" : "s"}`),
+        h("ul", { class: "hostgrid" }, grp.hosts.map((e) => h("li", {}, domainFilter ? hostLink(e) : h("span", {}, hostLink(e), h("span", { class: "muted small" }, ` · ${e.domain}`)))))))));
   }
-  if (data.unknown.length) {
+  if (unknown.length) {
     blocks.push(h("section", { class: "card" },
-      h("h2", {}, `Inconclusive (${data.unknown.length})`),
-      h("p", { class: "muted small" }, "Could not complete a TLS 1.3 probe (filtered, no TLS 1.3, or non-standard endpoint)."),
-      h("ul", { class: "affected" }, data.unknown.map((e) => h("li", {}, `${e.domain}: ${e.host}`, e.detail ? h("span", { class: "muted small" }, ` — ${e.detail}`) : null)))));
+      h("div", { class: "pqc-head" }, h("h2", {}, "Inconclusive"), h("span", { class: "pqc-badge" }, `${unknown.length}`)),
+      h("p", { class: "pqc-note" }, "Could not complete a TLS 1.3 probe (filtered, no TLS 1.3, or a non-standard endpoint)."),
+      ...hostGroups(unknown)));
   }
-  if (!data.ready.length && !data.action.length && !data.unknown.length) {
-    blocks.push(h("section", { class: "card empty" }, "No post-quantum data yet. Scan a domain to populate this."));
+  blocks.push(h("section", { class: "card" },
+    h("div", { class: "section-title" }, "About this check"),
+    h("p", { class: "pqc-note" }, h("b", {}, "Why it matters. "), "A classical key exchange (X25519, ECDHE) can be recorded now and decrypted once a large quantum computer exists. A post-quantum hybrid (ML-KEM / X25519MLKEM768) removes that future risk for traffic captured today."),
+    h("p", { class: "pqc-note" }, h("b", {}, "How it was measured. "), "A TLS 1.3 ClientHello with an empty key_share, so each server replies naming its single most-preferred group. No exploitation, no key generation, no credentials — a passive, read-only handshake."),
+    h("p", { class: "pqc-note" }, h("b", {}, "What “ready” means. "), "The server prefers an ML-KEM hybrid. A classical result means PQC is not prioritised by default, even if the stack could be configured for it.")));
+
+  if (!readyCount && !action.length && !unknown.length) {
+    blocks.splice(3, blocks.length, h("section", { class: "card empty" }, domainFilter ? `No post-quantum data for ${domainFilter} yet.` : "No post-quantum data yet. Scan a domain to populate this."));
   }
   return blocks;
 }
@@ -527,6 +560,7 @@ function renderDomain(detail) {
       current.status === "error" && h("div", { class: "error-text small" }, current.error)),
     h("div", { class: "actions" },
       h("button", { class: "primary", disabled: busy, onclick: async () => { await startScan([detail.domain], false, false); rerender(true); } }, busy ? "Scanning…" : "Rescan"),
+      latest && h("a", { class: "button", href: `#/pqc/${encodeURIComponent(detail.domain)}` }, "Post-quantum ↗"),
       latest && h("a", { class: "button", href: `/api/issues.csv?domain=${encodeURIComponent(detail.domain)}` }, "Export issues CSV"),
       latest && h("a", { class: "button", href: `/api/domains/${encodeURIComponent(detail.domain)}/report.json` }, "Download JSON"),
       remove),
@@ -615,13 +649,14 @@ async function rerender(force) {
         state.signature = signature;
       }
       queueLabel.textContent = "";
-    } else if (location.hash === "#/pqc") {
+    } else if (location.hash === "#/pqc" || location.hash.startsWith("#/pqc/")) {
+      const pqDomain = location.hash.startsWith("#/pqc/") ? decodeURIComponent(location.hash.slice(6)) : null;
       const data = await api("/api/pqc");
       const portfolioData = await api("/api/portfolio");
       active = portfolioData.domains.some((r) => r.status === "queued" || r.status === "running");
-      const signature = JSON.stringify(["pqc", data.ready_count, data.action_count, data.unknown_count]);
+      const signature = JSON.stringify(["pqc", pqDomain, data.ready_count, data.action_count, data.unknown_count]);
       if (force || (signature !== state.signature && !editing)) {
-        view.replaceChildren(...renderPqc(data));
+        view.replaceChildren(...renderPqc(data, pqDomain));
         state.signature = signature;
       }
       queueLabel.textContent = "";

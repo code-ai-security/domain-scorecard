@@ -107,6 +107,29 @@ tr:hover td { background: var(--wash); }
 .section-title { margin: 18px 0 6px; font-size: 13px; font-weight: 650; color: var(--ink-2); }
 .section-title:first-of-type { margin-top: 0; }
 
+/* Post-quantum readiness view */
+.pqc-intro { margin-bottom: 4px; }
+.pqc-intro h1 { font-size: 24px; margin-bottom: 4px; }
+.pqc-note { color: var(--ink-2); font-size: 13px; margin: 2px 0 14px; max-width: 72ch; }
+.tile.ready .value { color: var(--good); }
+.tile.warn .value { color: var(--serious); }
+.pqc-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; }
+.pqc-head h2 { margin: 0; }
+.pqc-badge { font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 999px; background: var(--wash); color: var(--ink-2); }
+.pqc-badge.ready { background: color-mix(in srgb, var(--good) 16%, transparent); color: var(--good); }
+.pqc-badge.warn { background: color-mix(in srgb, var(--serious) 22%, transparent); color: var(--serious); }
+.pqc-grp { margin: 14px 0; }
+.pqc-grp h3 { font-size: 13px; font-weight: 600; color: var(--ink-2); margin-bottom: 8px; }
+.pqc-grp h3 .tag { font-family: ui-monospace, Menlo, Consolas, monospace; color: var(--ink); }
+.hostgrid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 3px 16px; }
+.hostgrid li { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; padding: 3px 0; border-bottom: 1px solid var(--grid); min-width: 0; overflow-wrap: anywhere; }
+.hostgrid a { color: var(--series); text-decoration: none; }
+.hostgrid a:hover { text-decoration: underline; }
+.fixsteps { margin: 10px 0 0; padding-left: 0; list-style: none; counter-reset: s; }
+.fixsteps li { counter-increment: s; position: relative; padding: 7px 0 7px 32px; font-size: 13.5px; border-top: 1px solid var(--grid); color: var(--ink-2); }
+.fixsteps li::before { content: counter(s); position: absolute; left: 0; top: 7px; width: 21px; height: 21px; border-radius: 50%; background: var(--wash); color: var(--serious); font-size: 12px; font-weight: 600; display: grid; place-items: center; }
+.pqc-verify { background: var(--wash); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-top: 8px; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; overflow-x: auto; white-space: pre; }
+
 .chart svg { display: block; width: 100%; height: auto; }
 .chart text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .chart .gridline { stroke: var(--grid); stroke-width: 1; }
