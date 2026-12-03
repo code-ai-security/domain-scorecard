@@ -356,8 +356,8 @@ class Report:
     def unknown(self, factor, check, title, detail=""):
         self.add(factor, check, title, "unknown", detail=detail)
 
-    def note(self, factor, check, title, detail=""):
-        self.add(factor, check, title, "info", detail=detail)
+    def note(self, factor, check, title, detail="", affected=None):
+        self.add(factor, check, title, "info", detail=detail, affected=affected)
 
 
 class SubdomainReport:
@@ -770,6 +770,106 @@ def evaluate_certificate(host, not_after_ts, issuer, report, now=None):
     else:
         report.passed("network", "cert", "Certificate is valid and not expiring soon", affected=[
             link(f"https://{host}/", f"{days} days left, issuer: {issuer}")])
+
+
+# ---------------------------------------------------------------- post-quantum (PQC) readiness
+PQC_GROUPS = {0x11EC: "X25519MLKEM768", 0x6399: "X25519Kyber768Draft00",
+              0x11EB: "SecP256r1MLKEM768", 0x11ED: "SecP384r1MLKEM1024"}
+CLASSIC_GROUPS = {0x001d: "X25519", 0x0017: "secp256r1", 0x0018: "secp384r1", 0x0019: "secp521r1"}
+
+
+def _u16(n):
+    return bytes([(n >> 8) & 0xff, n & 0xff])
+
+
+def _pqc_client_hello(host):
+    """A TLS 1.3 ClientHello with an EMPTY key_share, so the server replies with a
+    HelloRetryRequest naming its single most-preferred supported group — revealing whether it
+    prefers an ML-KEM hybrid, with no key generation needed."""
+    groups = [0x11EC, 0x6399, 0x11EB, 0x11ED, 0x001d, 0x0017, 0x0018]
+    exts = b"\x00\x2b" + _u16(3) + b"\x02\x03\x04"                     # supported_versions: TLS1.3
+    gl = b"".join(_u16(g) for g in groups)
+    exts += b"\x00\x0a" + _u16(len(gl) + 2) + _u16(len(gl)) + gl        # supported_groups
+    sa = b"\x04\x03\x05\x03\x06\x03\x08\x04\x08\x05\x08\x06\x04\x01\x05\x01\x06\x01"
+    exts += b"\x00\x0d" + _u16(len(sa) + 2) + _u16(len(sa)) + sa        # signature_algorithms
+    exts += b"\x00\x33" + _u16(2) + _u16(0)                            # key_share: empty → force HRR
+    h = host.encode("idna") if host else b""
+    sni = _u16(len(h) + 3) + b"\x00" + _u16(len(h)) + h
+    exts += b"\x00\x00" + _u16(len(sni)) + sni                        # server_name
+    import os as _os
+    body = (b"\x03\x03" + _os.urandom(32) + b"\x20" + _os.urandom(32) + _u16(6)
+            + b"\x13\x01\x13\x02\x13\x03" + b"\x01\x00" + _u16(len(exts)) + exts)
+    hs = b"\x01" + bytes([(len(body) >> 16) & 0xff, (len(body) >> 8) & 0xff, len(body) & 0xff]) + body
+    return b"\x16\x03\x01" + _u16(len(hs)) + hs
+
+
+def _pqc_selected_group(server_hello_body):
+    """Read the selected group from a ServerHello/HelloRetryRequest key_share extension."""
+    try:
+        p = 4 + 2 + 32                                                # hs header + version + random
+        p += 1 + server_hello_body[p]                                 # session id
+        p += 2 + 1                                                    # cipher suite + compression
+        ext_len = (server_hello_body[p] << 8) | server_hello_body[p + 1]
+        p += 2
+        end = min(len(server_hello_body), p + ext_len)
+        while p + 4 <= end:
+            et = (server_hello_body[p] << 8) | server_hello_body[p + 1]
+            el = (server_hello_body[p + 2] << 8) | server_hello_body[p + 3]
+            p += 4
+            if et == 0x33 and el >= 2:                                # key_share: HRR carries the group
+                return (server_hello_body[p] << 8) | server_hello_body[p + 1]
+            p += el
+    except (IndexError, ValueError):
+        return None
+    return None
+
+
+def check_pqc(host, report):
+    """Post-quantum readiness: does the server support/prefer a quantum-resistant (ML-KEM hybrid)
+    TLS 1.3 key exchange? Informational hygiene check — 'not yet' is common and expected."""
+    try:
+        sock = open_socket(host, 443, 10)
+    except (OSError, BlockedTarget, LookupFailed, ValueError) as exc:
+        report.unknown("network", "pqc", "Post-quantum readiness not assessed", f"{host}:443 — {exc}")
+        return
+    try:
+        sock.sendall(_pqc_client_hello(host))
+        header = b""
+        while len(header) < 5:
+            chunk = sock.recv(5 - len(header))
+            if not chunk:
+                break
+            header += chunk
+        if len(header) < 5 or header[0] == 0x15:                      # alert → no TLS1.3 / rejected
+            report.unknown("network", "pqc", "Post-quantum readiness not assessed",
+                           f"{host}: no TLS 1.3 HelloRetryRequest (server does not support TLS 1.3 as offered)")
+            return
+        length = (header[3] << 8) | header[4]
+        body = b""
+        while len(body) < length:
+            chunk = sock.recv(length - len(body))
+            if not chunk:
+                break
+            body += chunk
+    except OSError as exc:
+        report.unknown("network", "pqc", "Post-quantum readiness not assessed", f"{host}: {exc}")
+        return
+    finally:
+        sock.close()
+    group = _pqc_selected_group(body) if body[:1] == b"\x02" else None
+    url = f"https://{host}/"
+    if group in PQC_GROUPS:
+        report.passed("network", "pqc", f"Post-quantum key exchange supported ({PQC_GROUPS[group]})",
+                      affected=[link(url, PQC_GROUPS[group])])
+    elif group in CLASSIC_GROUPS:
+        report.failed("network", "pqc", "No post-quantum key exchange (classical only)", "low",
+                      "The server prefers a classical key exchange, so traffic captured today could be "
+                      "decrypted by a future quantum computer ('harvest now, decrypt later').",
+                      "Enable TLS 1.3 hybrid ML-KEM (X25519MLKEM768) key exchange once your stack/CDN supports it.",
+                      [link(url, f"prefers {CLASSIC_GROUPS[group]}")])
+    else:
+        report.unknown("network", "pqc", "Post-quantum readiness inconclusive",
+                       f"{host}: could not read a TLS 1.3 group from the handshake reply")
 
 
 def check_tls(host, report):
@@ -1593,6 +1693,7 @@ def scan(domain, deep=False, progress=lambda stage: None):
             "dns": pool.submit(guarded, report, "dns", "dns", "DNS checks failed", check_dns, domain, report),
             "email": pool.submit(guarded, report, "email", "email", "Email checks failed", check_email, domain, report),
             "tls": pool.submit(guarded, report, "network", "tls", "TLS checks failed", check_tls, primary, report),
+            "pqc": pool.submit(guarded, report, "network", "pqc", "PQC readiness check failed", check_pqc, primary, report),
             "web": pool.submit(guarded, report, "web", "web", "Web checks failed", check_web, primary, report),
             "surface": pool.submit(guarded, report, "surface", "ct", "Subdomain discovery failed", check_surface,
                                    domain, report),
@@ -1617,6 +1718,7 @@ def scan(domain, deep=False, progress=lambda stage: None):
 
         def check_host(host):
             guarded(secondary, "network", "tls", "TLS checks failed", check_tls, host, secondary)
+            guarded(secondary, "network", "pqc", "PQC readiness check failed", check_pqc, host, secondary)
             guarded(secondary, "web", "web", "Web checks failed", check_web, host, secondary, domain)
 
         with cf.ThreadPoolExecutor(8) as pool:

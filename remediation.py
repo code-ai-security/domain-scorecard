@@ -161,6 +161,17 @@ GUIDE = {
         "verify": "curl -sI http://{host}/ | grep -iE '^(HTTP|location)'",
         "references": [OWASP + "Transport_Layer_Security_Cheat_Sheet.html"],
     },
+    "pqc": {
+        "why": "A classical TLS key exchange can be recorded today and decrypted once a large quantum computer exists ('harvest now, decrypt later'). A post-quantum (ML-KEM hybrid) key exchange removes that future risk for traffic captured now.",
+        "steps": ["Enable TLS 1.3 hybrid key exchange (X25519MLKEM768) at whatever terminates TLS for this host.",
+                  "If a CDN fronts it (Cloudflare, Vercel, Fastly, CloudFront), turn on post-quantum / ML-KEM support — it is often a single setting or already the default.",
+                  "For self-hosted origins, upgrade to OpenSSL 3.5+ or BoringSSL with ML-KEM and enable the X25519MLKEM768 group.",
+                  "Prioritise endpoints that carry long-lived secrets: authentication, PII and health data."],
+        "example": "# OpenSSL 3.5+ (confirm support)\nopenssl s_client -connect {host}:443 -groups X25519MLKEM768",
+        "verify": "openssl s_client -connect {host}:443 -groups X25519MLKEM768 2>/dev/null | grep -i 'Negotiated TLS1.3 group'",
+        "references": ["https://datatracker.ietf.org/doc/draft-ietf-tls-hybrid-design/",
+                       "https://blog.cloudflare.com/post-quantum-for-all/"],
+    },
     "hsts": {
         "why": "HSTS makes browsers refuse plain HTTP for your site, blocking downgrade attacks after the first visit.",
         "steps": ["Confirm all content works over HTTPS.",
